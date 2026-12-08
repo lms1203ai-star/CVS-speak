@@ -468,12 +468,46 @@
     };
 
     const FIREBASE_DB_URL = "https://inspra-poll-default-rtdb.asia-southeast1.firebasedatabase.app";
+    const IS_LAN_SERVER = window.location.protocol.startsWith("http") && !window.location.hostname.includes("github.io") && window.location.hostname !== "";
     let pollTimer = null;
+    let audienceFollowIdx = 0;
+    let audienceFollowTimer = null;
+
+    function getVoteEndpoint(path) {
+      return IS_LAN_SERVER ? `/api/${path}.json` : `${FIREBASE_DB_URL}/${path}.json`;
+    }
+
+    async function broadcastActiveQuestion(qIdx) {
+      if (!onlineMode) return;
+      try {
+        await fetch(getVoteEndpoint("active_question"), {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ idx: qIdx, updatedAt: Date.now() })
+        });
+      } catch (e) {
+        console.warn("Broadcast active question failed:", e);
+      }
+    }
+
+    async function fetchActiveQuestion() {
+      try {
+        const resp = await fetch(getVoteEndpoint("active_question"));
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        if (data && typeof data.idx === "number" && data.idx >= 0 && data.idx < 4) {
+          return data.idx;
+        }
+        return null;
+      } catch (e) {
+        return null;
+      }
+    }
 
     async function fetchLiveVotes(caseCode) {
       const key = caseCode.toLowerCase();
       try {
-        const resp = await fetch(`${FIREBASE_DB_URL}/votes/${key}.json`);
+        const resp = await fetch(getVoteEndpoint(`votes/${key}`));
         if (!resp.ok) return null;
         const data = await resp.json();
         if (Array.isArray(data) && data.length === 4) {
@@ -494,7 +528,7 @@
         const cur = await fetchLiveVotes(key);
         const base = cur || [0, 0, 0, 0];
         base[optIdx] = (Number(base[optIdx]) || 0) + 1;
-        await fetch(`${FIREBASE_DB_URL}/votes/${key}.json`, {
+        await fetch(getVoteEndpoint(`votes/${key}`), {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(base)
@@ -510,6 +544,7 @@
       if (!onlineMode || currentPart !== 2) return;
       const slide = ALL_PARTS[2][currentSlide];
       if (!slide) return;
+      broadcastActiveQuestion(currentSlide);
       const syncOnce = async () => {
         if (!onlineMode || currentPart !== 2) return;
         const remoteVotes = await fetchLiveVotes(slide.caseCode);
@@ -988,31 +1023,59 @@
       }
     }
 
+    function startAudienceFollowLoop() {
+      if (audienceFollowTimer) return;
+      const checkSync = async () => {
+        const remoteIdx = await fetchActiveQuestion();
+        if (remoteIdx !== null && remoteIdx !== audienceFollowIdx) {
+          audienceFollowIdx = remoteIdx;
+          renderAudienceMobileVote("live");
+        }
+      };
+      checkSync();
+      audienceFollowTimer = setInterval(checkSync, 1500);
+    }
+
     function renderAudienceMobileVote(code) {
       const cases = ALL_PARTS[2];
-      const idx = cases.findIndex(c => c.caseCode.toLowerCase() === code.toLowerCase());
-      const qIdx = idx >= 0 ? idx : 0;
+      const isLiveFollow = !code || code.toLowerCase() === "live";
+      let qIdx = audienceFollowIdx;
+      if (!isLiveFollow) {
+        const idx = cases.findIndex(c => c.caseCode.toLowerCase() === code.toLowerCase());
+        qIdx = idx >= 0 ? idx : 0;
+      } else {
+        startAudienceFollowLoop();
+      }
       const slide = cases[qIdx];
       const st = quizState[qIdx];
+      const modeBadge = isLiveFollow
+        ? `<span style="background:#FDF2F5;color:#8B1E3F;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:800;">● 已連線講者畫面（自動同步換題）</span>`
+        : `<span style="background:#F3F4F6;color:#4B5563;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:800;">單題模式</span>`;
       document.body.innerHTML = `
         <div style="min-height:100vh;background:#F4F5F7;padding:18px;display:flex;flex-direction:column;justify-content:center;align-items:center;">
-          <div style="width:100%;max-width:460px;background:#fff;border-radius:20px;border-top:6px solid #8B1E3F;padding:20px;">
-            <div style="font-size:12px;font-weight:800;color:#8B1E3F;">聽眾即時投票｜個案 ${slide.caseCode}</div>
-            <h2 style="font-size:18px;margin:6px 0 12px;">${slide.title}</h2>
-            <div style="display:flex;flex-direction:column;gap:10px;">
-              ${slide.options.map((opt, i) => `<button onclick="submitMobileVote(${qIdx},${i})" style="text-align:left;padding:13px 15px;border-radius:12px;border:2px solid ${st.picked===i?'#8B1E3F':'#E5E7EB'};background:${st.picked===i?'#FDF2F5':'#fff'};font-size:14px;font-weight:800;cursor:pointer;">${opt}</button>`).join("")}
+          <div style="width:100%;max-width:460px;background:#fff;border-radius:20px;border-top:6px solid #8B1E3F;padding:20px;box-shadow:0 10px 28px rgba(0,0,0,0.06);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-size:12px;font-weight:800;color:#8B1E3F;">聽眾即時投票（${qIdx + 1} / ${cases.length}）｜個案 ${slide.caseCode}</span>
+              ${modeBadge}
             </div>
-            ${st.picked !== null ? `<div style="margin-top:12px;padding:10px;border-radius:10px;background:#F0FDF4;color:#166534;font-size:13px;font-weight:700;">已記錄您的選擇，請參考大螢幕統計與解析。</div>` : ""}
+            <h2 style="font-size:18px;margin:6px 0 12px;line-height:1.4;">${slide.title}</h2>
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              ${slide.options.map((opt, i) => `<button onclick="submitMobileVote(${qIdx},${i},'${isLiveFollow ? "live" : slide.caseCode}')" ${st.picked !== null ? "disabled" : ""} style="text-align:left;padding:13px 15px;border-radius:12px;border:2px solid ${st.picked===i?'#8B1E3F':'#E5E7EB'};background:${st.picked===i?'#FDF2F5':'#fff'};color:#1F2937;font-size:14px;font-weight:800;cursor:${st.picked!==null?'default':'pointer'};opacity:${st.picked!==null && st.picked!==i ? '0.6' : '1'};">${opt}</button>`).join("")}
+            </div>
+            ${st.picked !== null
+              ? `<div style="margin-top:12px;padding:11px 12px;border-radius:10px;background:#F0FDF4;color:#166534;font-size:13px;font-weight:700;line-height:1.5;">已送出您的選擇！請看大螢幕解析；講者切換下一題時，此頁面會自動更新，無需重新掃碼。</div>`
+              : `<div style="margin-top:12px;font-size:12px;color:#6B7280;text-align:center;">請點選上方選項送出（每題限投一票）</div>`}
           </div>
         </div>`;
     }
 
-    async function submitMobileVote(qIdx, optIdx) {
+    async function submitMobileVote(qIdx, optIdx, modeCode) {
+      if (quizState[qIdx].picked !== null) return;
       quizState[qIdx].picked = optIdx;
+      renderAudienceMobileVote(modeCode);
       const code = ALL_PARTS[2][qIdx].caseCode;
       const updated = await pushFirebaseVote(code, optIdx);
       if (updated) quizState[qIdx].votes = updated;
-      renderAudienceMobileVote(code);
     }
 
     function render() {
@@ -1034,7 +1097,7 @@
           const qState = quizState[currentSlide];
           const totalVotes = qState.votes.reduce((a, b) => a + b, 0);
           const labels = ["A", "B", "C", "D"];
-          const pollUrl = `${window.location.href.split("?")[0]}?vote=${slide.caseCode.toLowerCase()}`;
+          const pollUrl = `${window.location.href.split("?")[0]}?vote=live`;
           const pollPanel = onlineMode
             ? `<div class="qr-box"><div style="font-size:0.82em;font-weight:800;color:var(--burgundy);">線上 QR Code 投票頁</div><div onclick="openQrZoom('${pollUrl}')" title="點擊放大方便遠距離掃描" style="cursor:zoom-in;display:flex;justify-content:center;margin:6px 0;">${QRGen.makeSvg(pollUrl, 164)}</div><div style="font-size:0.68em;color:var(--burgundy);font-weight:700;margin-bottom:4px;">點擊 QR Code 可放大檢視 ⤢</div><div style="font-size:0.7em;color:var(--muted);word-break:break-all;margin-bottom:6px;">${pollUrl}</div><button type="button" class="ctrl-btn" onclick="copyPollUrl('${pollUrl}', this)">複製投票連結</button></div>`
             : `<div style="background:#fff;border-radius:10px;padding:10px;border:1px solid var(--slate-mid);"><div style="font-size:0.82em;font-weight:800;color:var(--burgundy);">單機離線模擬投票</div><div style="font-size:0.75em;color:var(--muted);margin-top:2px;">點擊選項即時模擬票數與解析</div></div>`;
@@ -1274,7 +1337,7 @@
       if (onlineMode && currentPart === 2) {
         const code = ALL_PARTS[2][currentSlide].caseCode.toLowerCase();
         try {
-          await fetch(`${FIREBASE_DB_URL}/votes/${code}.json`, {
+          await fetch(getVoteEndpoint(`votes/${code}`), {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify([0, 0, 0, 0])
