@@ -443,6 +443,7 @@
     </div>
   </div>
 
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/Flip.min.js"></script>
   <script>
@@ -933,161 +934,41 @@
       ]
     ];
 
-    // 標準 ISO/IEC 18004 QR Code 產生器（零外部依賴，離線與線上皆可產生真實可掃描 QR Code）
-    const QRGen = (() => {
-      const EXP = new Array(256), LOG = new Array(256);
-      for (let i = 0; i < 8; i++) EXP[i] = 1 << i;
-      for (let i = 8; i < 256; i++) EXP[i] = EXP[i - 4] ^ EXP[i - 5] ^ EXP[i - 6] ^ EXP[i - 8];
-      for (let i = 0; i < 255; i++) LOG[EXP[i]] = i;
-      const gmul = (a, b) => (a && b) ? EXP[(LOG[a] + LOG[b]) % 255] : 0;
-      const rsPoly = (deg) => {
-        let p = [1];
-        for (let i = 0; i < deg; i++) {
-          const next = new Array(p.length + 1).fill(0);
-          for (let j = 0; j < p.length; j++) {
-            next[j] ^= p[j];
-            next[j + 1] ^= gmul(p[j], EXP[i]);
-          }
-          p = next;
+    // 標準 QR Code 產生器（採用 qrcode-generator，M 級 15% 容錯＋標準 4 模組靜默白邊）
+    const QRGen = {
+      makeSvg(text, pixelSize = 164) {
+        if (window.qrcode) {
+          const qr = window.qrcode(0, "M");
+          qr.addData(text);
+          qr.make();
+          const cellSize = Math.max(3, Math.floor(pixelSize / (qr.getModuleCount() + 8)));
+          return qr.createSvgTag(cellSize, 4);
         }
-        return p;
-      };
-      const rsEncode = (data, ecLen) => {
-        const gen = rsPoly(ecLen);
-        const res = data.concat(new Array(ecLen).fill(0));
-        for (let i = 0; i < data.length; i++) {
-          const coef = res[i];
-          if (coef !== 0) {
-            for (let j = 0; j < gen.length; j++) res[i + j] ^= gmul(gen[j], coef);
-          }
-        }
-        return res.slice(data.length);
-      };
-      // Versions 1..6 (ECC Level L): [totalCodewords, ecCodewords, alignmentCenter]
-      const VER_INFO = [
-        null,
-        [26, 7, []],
-        [44, 10, [6, 18]],
-        [70, 15, [6, 22]],
-        [100, 20, [6, 26]],
-        [134, 26, [6, 30]],
-        [172, 36, [6, 34]]
-      ];
-      function makeSvg(text) {
-        const bytes = Array.from(new TextEncoder().encode(text));
-        let ver = 1;
-        for (let v = 1; v <= 6; v++) {
-          const cap = VER_INFO[v][0] - VER_INFO[v][1] - 2;
-          if (bytes.length <= cap) { ver = v; break; }
-        }
-        const [totalCW, ecCW, align] = VER_INFO[ver];
-        const dataCW = totalCW - ecCW;
-        const bits = [];
-        const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1); };
-        pushBits(0b0100, 4); // Byte mode
-        pushBits(bytes.length, 8);
-        bytes.forEach(b => pushBits(b, 8));
-        pushBits(0, Math.min(4, dataCW * 8 - bits.length));
-        while (bits.length % 8 !== 0) bits.push(0);
-        const codewords = [];
-        for (let i = 0; i < bits.length; i += 8) {
-          let b = 0;
-          for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
-          codewords.push(b);
-        }
-        const pads = [0xEC, 0x11];
-        let pi = 0;
-        while (codewords.length < dataCW) codewords.push(pads[pi++ % 2]);
-        const allCW = codewords.concat(rsEncode(codewords, ecCW));
-
-        const size = ver * 4 + 17;
-        const mod = Array.from({ length: size }, () => new Array(size).fill(null));
-        const func = Array.from({ length: size }, () => new Array(size).fill(false));
-        const setFunc = (r, c, v) => { if (r >= 0 && r < size && c >= 0 && c < size) { mod[r][c] = v ? 1 : 0; func[r][c] = true; } };
-
-        const placeFinder = (r0, c0) => {
-          for (let r = -1; r <= 7; r++) {
-            for (let c = -1; c <= 7; c++) {
-              const inBox = r >= 0 && r <= 6 && c >= 0 && c <= 6;
-              const onBorder = r === 0 || r === 6 || c === 0 || c === 6;
-              const inCore = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-              setFunc(r0 + r, c0 + c, inBox && (onBorder || inCore));
-            }
-          }
-        };
-        placeFinder(0, 0);
-        placeFinder(0, size - 7);
-        placeFinder(size - 7, 0);
-
-        if (align.length) {
-          for (const ar of align) {
-            for (const ac of align) {
-              if (func[ar][ac]) continue;
-              for (let r = -2; r <= 2; r++) {
-                for (let c = -2; c <= 2; c++) {
-                  setFunc(ar + r, ac + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
-                }
-              }
-            }
-          }
-        }
-        for (let i = 8; i < size - 8; i++) {
-          if (!func[6][i]) setFunc(6, i, i % 2 === 0);
-          if (!func[i][6]) setFunc(i, 6, i % 2 === 0);
-        }
-        setFunc(size - 8, 8, true); // Dark module
-
-        // Reserve format info
-        for (let i = 0; i < 9; i++) {
-          if (!func[8][i]) setFunc(8, i, false);
-          if (!func[i][8]) setFunc(i, 8, false);
-        }
-        for (let i = 0; i < 8; i++) {
-          if (!func[8][size - 1 - i]) setFunc(8, size - 1 - i, false);
-          if (!func[size - 1 - i][8]) setFunc(size - 1 - i, 8, false);
-        }
-
-        // Place data bits zigzag with mask 0 ((r + c) % 2 === 0)
-        const bitStream = [];
-        allCW.forEach(cw => { for (let i = 7; i >= 0; i--) bitStream.push((cw >> i) & 1); });
-        let bi = 0, up = true;
-        for (let c = size - 1; c > 0; c -= 2) {
-          if (c === 6) c--;
-          for (let step = 0; step < size; step++) {
-            const r = up ? size - 1 - step : step;
-            for (let dc = 0; dc < 2; dc++) {
-              const cc = c - dc;
-              if (!func[r][cc]) {
-                const rawBit = bi < bitStream.length ? bitStream[bi++] : 0;
-                mod[r][cc] = rawBit ^ (((r + cc) % 2 === 0) ? 1 : 0);
-              }
-            }
-          }
-          up = !up;
-        }
-
-        // Format bits for ECC Level L (01) + Mask 0 (000) => 0x77C4
-        const fmt = 0x77C4;
-        const fBits = [];
-        for (let i = 14; i >= 0; i--) fBits.push((fmt >> i) & 1);
-        const coords1 = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
-        const coords2 = [[size-1,8],[size-2,8],[size-3,8],[size-4,8],[size-5,8],[size-6,8],[size-7,8],[8,size-8],[8,size-7],[8,size-6],[8,size-5],[8,size-4],[8,size-3],[8,size-2],[8,size-1]];
-        for (let i = 0; i < 15; i++) {
-          mod[coords1[i][0]][coords1[i][1]] = fBits[i];
-          mod[coords2[i][0]][coords2[i][1]] = fBits[i];
-        }
-
-        let rects = "";
-        for (let r = 0; r < size; r++) {
-          for (let c = 0; c < size; c++) {
-            if (mod[r][c]) rects += `<rect x="${c + 2}" y="${r + 2}" width="1" height="1" fill="#1F2937"/>`;
-          }
-        }
-        const vb = size + 4;
-        return `<svg class="qr-svg" viewBox="0 0 ${vb} ${vb}" shape-rendering="crispEdges" style="width:136px;height:136px;background:#fff;padding:4px;border-radius:8px;">${rects}</svg>`;
+        return `<div style="padding:12px;color:#B91C1C;font-size:12px;font-weight:700;">QR 函式庫載入失敗，請檢查網路或使用下方複製連結</div>`;
       }
-      return { makeSvg };
-    })();
+    };
+
+    function copyPollUrl(url, btn) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(() => {
+          const old = btn.textContent;
+          btn.textContent = "已複製連結！";
+          setTimeout(() => { btn.textContent = old; }, 1600);
+        });
+      }
+    }
+
+    function openQrZoom(url) {
+      document.getElementById("modalTag").textContent = "聽眾掃描放大檢視";
+      document.getElementById("modalTitle").textContent = "請使用手機相機掃描下方 QR Code";
+      document.getElementById("modalBody").innerHTML =
+        `<div style="display:flex;flex-direction:column;align-items:center;gap:12px;">
+           <div style="background:#fff;padding:8px;border:1px solid #E5E7EB;border-radius:12px;">${QRGen.makeSvg(url, 260)}</div>
+           <div style="font-size:0.84em;color:#4B5563;word-break:break-all;text-align:center;">${url}</div>
+         </div>`;
+      document.getElementById("modalRef").innerHTML = `提示：支援遠距離投影掃描；若院內網路限制外部 CDN，可將 <code>qrcode.min.js</code> 放於同目錄離線載入。`;
+      document.getElementById("detailModal").classList.add("open");
+    }
 
     function evalNHI() {
       const pre = document.getElementById("nhiPre")?.checked;
@@ -1155,7 +1036,7 @@
           const labels = ["A", "B", "C", "D"];
           const pollUrl = `${window.location.href.split("?")[0]}?vote=${slide.caseCode.toLowerCase()}`;
           const pollPanel = onlineMode
-            ? `<div class="qr-box"><div style="font-size:0.82em;font-weight:800;color:var(--burgundy);">線上 QR Code 投票頁</div>${QRGen.makeSvg(pollUrl)}<div style="font-size:0.7em;color:var(--muted);word-break:break-all;">${pollUrl}</div></div>`
+            ? `<div class="qr-box"><div style="font-size:0.82em;font-weight:800;color:var(--burgundy);">線上 QR Code 投票頁</div><div onclick="openQrZoom('${pollUrl}')" title="點擊放大方便遠距離掃描" style="cursor:zoom-in;display:flex;justify-content:center;margin:6px 0;">${QRGen.makeSvg(pollUrl, 164)}</div><div style="font-size:0.68em;color:var(--burgundy);font-weight:700;margin-bottom:4px;">點擊 QR Code 可放大檢視 ⤢</div><div style="font-size:0.7em;color:var(--muted);word-break:break-all;margin-bottom:6px;">${pollUrl}</div><button type="button" class="ctrl-btn" onclick="copyPollUrl('${pollUrl}', this)">複製投票連結</button></div>`
             : `<div style="background:#fff;border-radius:10px;padding:10px;border:1px solid var(--slate-mid);"><div style="font-size:0.82em;font-weight:800;color:var(--burgundy);">單機離線模擬投票</div><div style="font-size:0.75em;color:var(--muted);margin-top:2px;">點擊選項即時模擬票數與解析</div></div>`;
           const voteBars = qState.votes.map((v, idx) => {
             const pct = totalVotes ? Math.round((v / totalVotes) * 100) : 0;
