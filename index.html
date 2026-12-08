@@ -478,6 +478,9 @@
         if (Array.isArray(data) && data.length === 4) {
           return data.map(n => Number(n) || 0);
         }
+        if (data === null) {
+          return [0, 0, 0, 0];
+        }
         return null;
       } catch (e) {
         return null;
@@ -1239,7 +1242,24 @@
         }
       }
     }
-    function resetQuiz() { quizState[currentSlide].picked = null; render(); }
+    async function resetQuiz() {
+      const st = quizState[currentSlide];
+      st.picked = null;
+      st.votes = [0, 0, 0, 0];
+      render();
+      if (onlineMode && currentPart === 2) {
+        const code = ALL_PARTS[2][currentSlide].caseCode.toLowerCase();
+        try {
+          await fetch(`${FIREBASE_DB_URL}/votes/${code}.json`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify([0, 0, 0, 0])
+          });
+        } catch (e) {
+          console.error("Failed to reset Firebase votes:", e);
+        }
+      }
+    }
     function toggleRef() { document.getElementById("refBox")?.classList.toggle("open"); }
     function jumpToPart(idx) { currentPart = idx; currentSlide = 0; revealedStep = 0; activeZoomIdx = null; document.getElementById("lightboxBackdrop")?.classList.remove("active"); document.querySelectorAll(".part-tab").forEach((b, i) => b.classList.toggle("active", i === idx)); render(); }
     function selectPart(idx, btn) { currentPart = idx; currentSlide = 0; revealedStep = 0; activeZoomIdx = null; document.getElementById("lightboxBackdrop")?.classList.remove("active"); document.querySelectorAll(".part-tab").forEach(b => b.classList.remove("active")); btn.classList.add("active"); render(); }
