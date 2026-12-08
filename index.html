@@ -466,6 +466,68 @@
       3: { picked: null, votes: [11, 67, 13, 9] }
     };
 
+    const FIREBASE_DB_URL = "https://inspra-poll-default-rtdb.asia-southeast1.firebasedatabase.app";
+    let pollTimer = null;
+
+    async function fetchLiveVotes(caseCode) {
+      const key = caseCode.toLowerCase();
+      try {
+        const resp = await fetch(`${FIREBASE_DB_URL}/votes/${key}.json`);
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        if (Array.isArray(data) && data.length === 4) {
+          return data.map(n => Number(n) || 0);
+        }
+        return null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    async function pushFirebaseVote(caseCode, optIdx) {
+      const key = caseCode.toLowerCase();
+      try {
+        const cur = await fetchLiveVotes(key);
+        const base = cur || [0, 0, 0, 0];
+        base[optIdx] = (Number(base[optIdx]) || 0) + 1;
+        await fetch(`${FIREBASE_DB_URL}/votes/${key}.json`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(base)
+        });
+        return base;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function startLivePolling() {
+      stopLivePolling();
+      if (!onlineMode || currentPart !== 2) return;
+      const slide = ALL_PARTS[2][currentSlide];
+      if (!slide) return;
+      const syncOnce = async () => {
+        if (!onlineMode || currentPart !== 2) return;
+        const remoteVotes = await fetchLiveVotes(slide.caseCode);
+        if (remoteVotes) {
+          const prev = quizState[currentSlide].votes;
+          if (JSON.stringify(prev) !== JSON.stringify(remoteVotes)) {
+            quizState[currentSlide].votes = remoteVotes;
+            render();
+          }
+        }
+      };
+      syncOnce();
+      pollTimer = setInterval(syncOnce, 1800);
+    }
+
+    function stopLivePolling() {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
     const ALL_PARTS = [
       [
         {
@@ -918,9 +980,12 @@
         </div>`;
     }
 
-    function submitMobileVote(qIdx, optIdx) {
+    async function submitMobileVote(qIdx, optIdx) {
       quizState[qIdx].picked = optIdx;
-      renderAudienceMobileVote(ALL_PARTS[2][qIdx].caseCode);
+      const code = ALL_PARTS[2][qIdx].caseCode;
+      const updated = await pushFirebaseVote(code, optIdx);
+      if (updated) quizState[qIdx].votes = updated;
+      renderAudienceMobileVote(code);
     }
 
     function render() {
@@ -1048,6 +1113,7 @@
 
         const refsHtml = slide.refs.map(r => `• ${r.text} <a href="${r.url}" target="_blank" rel="noopener noreferrer">[前往原文網頁 ↗]</a>`).join("<br>");
         card.innerHTML = `<div class="top-stripe"></div><div class="slide-head"><div class="head-top"><div class="slide-kicker">${slide.kicker}</div><div class="slide-counter">Part 0${currentPart+1}（${currentSlide+1} / ${slides.length}）</div></div><div class="slide-title">${slide.title}</div><div class="slide-sub">${slide.sub}</div></div>${bodyHtml}<div class="ref-bar"><button class="ref-btn" onclick="toggleRef()">文獻與指引出處（點擊展開外部連結） ▾</button><div class="ref-box" id="refBox">${refsHtml}</div></div>`;
+        startLivePolling();
       } catch (err) {
         console.error(err);
         document.getElementById("slideCard").innerHTML = `<div style="padding:24px;color:#8B1E3F;font-weight:800;">渲染發生例外，請重新整理。</div>`;
@@ -1159,7 +1225,20 @@
       document.getElementById("detailModal").classList.add("open");
     }
     function closeModal() { document.getElementById("detailModal").classList.remove("open"); }
-    function pickOption(idx) { const st = quizState[currentSlide]; st.picked = idx; st.votes[idx] += 1; render(); }
+    async function pickOption(idx) {
+      const st = quizState[currentSlide];
+      st.picked = idx;
+      st.votes[idx] += 1;
+      render();
+      if (onlineMode && currentPart === 2) {
+        const code = ALL_PARTS[2][currentSlide].caseCode;
+        const updated = await pushFirebaseVote(code, idx);
+        if (updated) {
+          st.votes = updated;
+          render();
+        }
+      }
+    }
     function resetQuiz() { quizState[currentSlide].picked = null; render(); }
     function toggleRef() { document.getElementById("refBox")?.classList.toggle("open"); }
     function jumpToPart(idx) { currentPart = idx; currentSlide = 0; revealedStep = 0; activeZoomIdx = null; document.getElementById("lightboxBackdrop")?.classList.remove("active"); document.querySelectorAll(".part-tab").forEach((b, i) => b.classList.toggle("active", i === idx)); render(); }
