@@ -469,74 +469,125 @@
 
     const FIREBASE_DB_URL = "https://inspra-poll-default-rtdb.asia-southeast1.firebasedatabase.app";
     const IS_LAN_SERVER = window.location.protocol.startsWith("http") && !window.location.hostname.includes("github.io") && window.location.hostname !== "";
+    const pollChannel = (typeof BroadcastChannel !== "undefined") ? new BroadcastChannel("cvs_eplerenone_poll_sync_v1") : null;
     let pollTimer = null;
     let audienceFollowIdx = 0;
     let audienceFollowTimer = null;
+    let syncStatusText = "尚未同步";
+    let syncStatusOk = false;
 
     function getVoteEndpoint(path) {
       return IS_LAN_SERVER ? `/api/${path}.json` : `${FIREBASE_DB_URL}/${path}.json`;
     }
 
+    function writeLocalSyncState(key, value) {
+      try {
+        localStorage.setItem(`cvs_poll_${key}`, JSON.stringify({ value, ts: Date.now() }));
+      } catch (e) {}
+      if (pollChannel) {
+        try {
+          pollChannel.postMessage({ key, value, ts: Date.now() });
+        } catch (e) {}
+      }
+    }
+
+    function readLocalSyncState(key) {
+      try {
+        const raw = localStorage.getItem(`cvs_poll_${key}`);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed ? parsed.value : null;
+      } catch (e) {
+        return null;
+      }
+    }
+
     async function broadcastActiveQuestion(qIdx) {
       if (!onlineMode) return;
+      const safeIdx = Math.max(0, Math.min(3, Number(qIdx) || 0));
+      const payload = { idx: safeIdx, updatedAt: Date.now() };
+      writeLocalSyncState("active_question", payload);
       try {
-        await fetch(getVoteEndpoint("active_question"), {
+        const resp = await fetch(getVoteEndpoint("active_question"), {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ idx: qIdx, updatedAt: Date.now() })
+          body: JSON.stringify(payload)
         });
+        if (resp.ok) {
+          syncStatusOk = true;
+          syncStatusText = `已廣播第 ${safeIdx + 1} 題（雲端同步正常）`;
+        } else {
+          syncStatusOk = false;
+          syncStatusText = `雲端寫入狀態 ${resp.status}（請檢查 Firebase RTDB 規則）`;
+        }
       } catch (e) {
-        console.warn("Broadcast active question failed:", e);
+        syncStatusOk = false;
+        syncStatusText = "雲端連線失敗（僅本機／同瀏覽器同步）";
       }
     }
 
     async function fetchActiveQuestion() {
       try {
-        const resp = await fetch(getVoteEndpoint("active_question"));
-        if (!resp.ok) return null;
-        const data = await resp.json();
-        if (data && typeof data.idx === "number" && data.idx >= 0 && data.idx < 4) {
-          return data.idx;
+        const resp = await fetch(getVoteEndpoint("active_question"), { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && typeof data.idx === "number" && data.idx >= 0 && data.idx < 4) {
+            syncStatusOk = true;
+            syncStatusText = `已同步第 ${data.idx + 1} 題`;
+            return data.idx;
+          }
+          if (data === null) {
+            syncStatusOk = true;
+            syncStatusText = "雲端已連線（等待講者切換題目）";
+          }
+        } else {
+          syncStatusOk = false;
+          syncStatusText = `雲端讀取狀態 ${resp.status}`;
         }
-        return null;
       } catch (e) {
-        return null;
+        syncStatusOk = false;
+        syncStatusText = "雲端讀取失敗，改用本機同步";
       }
+      const localData = readLocalSyncState("active_question");
+      if (localData && typeof localData.idx === "number" && localData.idx >= 0 && localData.idx < 4) {
+        return localData.idx;
+      }
+      return null;
     }
 
     async function fetchLiveVotes(caseCode) {
       const key = caseCode.toLowerCase();
       try {
-        const resp = await fetch(getVoteEndpoint(`votes/${key}`));
-        if (!resp.ok) return null;
-        const data = await resp.json();
-        if (Array.isArray(data) && data.length === 4) {
-          return data.map(n => Number(n) || 0);
+        const resp = await fetch(getVoteEndpoint(`votes/${key}`), { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (Array.isArray(data) && data.length === 4) {
+            return data.map(n => Number(n) || 0);
+          }
+          if (data === null) {
+            return [0, 0, 0, 0];
+          }
         }
-        if (data === null) {
-          return [0, 0, 0, 0];
-        }
-        return null;
-      } catch (e) {
-        return null;
-      }
+      } catch (e) {}
+      const localVotes = readLocalSyncState(`votes_${key}`);
+      return Array.isArray(localVotes) && localVotes.length === 4 ? localVotes : null;
     }
 
     async function pushFirebaseVote(caseCode, optIdx) {
       const key = caseCode.toLowerCase();
+      const cur = (await fetchLiveVotes(key)) || [0, 0, 0, 0];
+      const next = cur.map(n => Number(n) || 0);
+      next[optIdx] = (next[optIdx] || 0) + 1;
+      writeLocalSyncState(`votes_${key}`, next);
       try {
-        const cur = await fetchLiveVotes(key);
-        const base = cur || [0, 0, 0, 0];
-        base[optIdx] = (Number(base[optIdx]) || 0) + 1;
-        await fetch(getVoteEndpoint(`votes/${key}`), {
+        const resp = await fetch(getVoteEndpoint(`votes/${key}`), {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(base)
+          body: JSON.stringify(next)
         });
-        return base;
-      } catch (e) {
-        return null;
-      }
+        if (resp.ok) return next;
+      } catch (e) {}
+      return next;
     }
 
     function startLivePolling() {
@@ -547,6 +598,7 @@
       broadcastActiveQuestion(currentSlide);
       const syncOnce = async () => {
         if (!onlineMode || currentPart !== 2) return;
+        await broadcastActiveQuestion(currentSlide);
         const remoteVotes = await fetchLiveVotes(slide.caseCode);
         if (remoteVotes) {
           const prev = quizState[currentSlide].votes;
@@ -1023,17 +1075,46 @@
       }
     }
 
+    function applyAudienceQuestionIndex(newIdx) {
+      if (typeof newIdx !== "number" || newIdx < 0 || newIdx >= ALL_PARTS[2].length) return;
+      if (newIdx !== audienceFollowIdx) {
+        audienceFollowIdx = newIdx;
+        renderAudienceMobileVote("live");
+      }
+    }
+
+    if (pollChannel) {
+      pollChannel.addEventListener("message", ev => {
+        if (audienceVoteCode && audienceVoteCode.toLowerCase() === "live") {
+          const msg = ev.data;
+          if (msg && msg.key === "active_question" && msg.value && typeof msg.value.idx === "number") {
+            applyAudienceQuestionIndex(msg.value.idx);
+          }
+        }
+      });
+    }
+
+    window.addEventListener("storage", ev => {
+      if (audienceVoteCode && audienceVoteCode.toLowerCase() === "live" && ev.key === "cvs_poll_active_question" && ev.newValue) {
+        try {
+          const parsed = JSON.parse(ev.newValue);
+          if (parsed && parsed.value && typeof parsed.value.idx === "number") {
+            applyAudienceQuestionIndex(parsed.value.idx);
+          }
+        } catch (e) {}
+      }
+    });
+
     function startAudienceFollowLoop() {
       if (audienceFollowTimer) return;
       const checkSync = async () => {
         const remoteIdx = await fetchActiveQuestion();
-        if (remoteIdx !== null && remoteIdx !== audienceFollowIdx) {
-          audienceFollowIdx = remoteIdx;
-          renderAudienceMobileVote("live");
+        if (remoteIdx !== null) {
+          applyAudienceQuestionIndex(remoteIdx);
         }
       };
       checkSync();
-      audienceFollowTimer = setInterval(checkSync, 1500);
+      audienceFollowTimer = setInterval(checkSync, 1200);
     }
 
     function renderAudienceMobileVote(code) {
